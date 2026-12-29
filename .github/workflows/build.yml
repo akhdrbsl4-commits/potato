@@ -1,0 +1,191 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create project files
+        run: |
+          mkdir -p ui android src-tauri/src
+          cat > ui/index.html <<'POTATO_EOF'
+          <!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>
+          :root{--bg:#f3d9a4;--ink:#3b2410;--skin:#a8662b}
+          *{box-sizing:border-box;font-family:system-ui,sans-serif}
+          body{margin:0;min-height:100vh;display:flex;flex-direction:column;justify-content:center;gap:14px;padding:24px;background:var(--bg);color:var(--ink)}
+          h1{margin:0 0 12px;text-align:center;font-size:56px;font-weight:900}
+          input,button{width:100%;font-size:18px;padding:16px;border-radius:14px;border:2px solid var(--ink)}
+          button{background:var(--skin);color:#fff;font-weight:700}
+          button:disabled{opacity:.5}
+          progress{width:100%;accent-color:var(--skin)}
+          p{margin:0;text-align:center;min-height:3em;overflow-wrap:anywhere}
+          </style>
+          <h1>Potato 🥔</h1>
+          <input id="url" type="url" dir="ltr" placeholder="الصق رابط الفيديو">
+          <button id="go" disabled>تحميل</button>
+          <progress id="bar" max="100" value="0"></progress>
+          <p id="msg" role="status">جاري التجهيز…</p>
+          <script>
+          const $=id=>document.getElementById(id);
+          function status(text,ready){$('msg').textContent=text;$('go').disabled=!ready}
+          function progress(v){$('bar').value=Math.max(0,v)}
+          $('go').onclick=()=>{
+            const m=$('url').value.match(/https?:\/\/\S+/);
+            if(!m)return status('الرابط مو صحيح',true);
+            progress(0);status('جاري التحميل…',false);Potato.download(m[0]);
+          };
+          Potato.ready();
+          </script></html>
+          POTATO_EOF
+          cat > android/MainActivity.kt <<'POTATO_EOF'
+          package com.potato.app
+
+          import android.os.Bundle
+          import android.os.Environment
+          import android.webkit.JavascriptInterface
+          import android.webkit.WebView
+          import com.yausername.ffmpeg.FFmpeg
+          import com.yausername.youtubedl_android.YoutubeDL
+          import com.yausername.youtubedl_android.YoutubeDLRequest
+          import org.json.JSONObject
+          import java.io.File
+          import kotlin.concurrent.thread
+
+          class MainActivity : TauriActivity() {
+            private var web: WebView? = null
+            private var started = false
+
+            override fun onCreate(savedInstanceState: Bundle?) {
+              super.onCreate(savedInstanceState)
+            }
+
+            override fun onWebViewCreate(webView: WebView) {
+              web = webView
+              webView.addJavascriptInterface(Bridge(), "Potato")
+            }
+
+            private fun js(code: String) = runOnUiThread { web?.evaluateJavascript(code, null) }
+            private fun status(text: String, ready: Boolean) = js("status(${JSONObject.quote(text)},$ready)")
+
+            inner class Bridge {
+              @JavascriptInterface
+              fun ready() {
+                if (started) return
+                started = true
+                thread {
+                  try {
+                    YoutubeDL.getInstance().init(applicationContext)
+                    FFmpeg.getInstance().init(applicationContext)
+                    try {
+                      YoutubeDL.getInstance().updateYoutubeDL(applicationContext, YoutubeDL.UpdateChannel.STABLE)
+                    } catch (_: Exception) {}
+                    status("جاهز", true)
+                  } catch (e: Exception) {
+                    status("فشل التجهيز: ${e.message}", false)
+                  }
+                }
+              }
+
+              @JavascriptInterface
+              fun download(url: String) {
+                if (!url.startsWith("http")) return
+                thread {
+                  try {
+                    val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Potato")
+                    dir.mkdirs()
+                    val req = YoutubeDLRequest(url)
+                    req.addOption("-o", "${dir.absolutePath}/%(title).80B [%(id)s].%(ext)s")
+                    req.addOption("-S", "res:1080,ext:mp4:m4a")
+                    req.addOption("--merge-output-format", "mp4")
+                    req.addOption("--no-playlist")
+                    req.addOption("--no-mtime")
+                    YoutubeDL.getInstance().execute(req, null) { p, _, _ -> js("progress($p)") }
+                    js("progress(100)")
+                    status("تم الحفظ في Download/Potato", true)
+                  } catch (e: Exception) {
+                    status("ما تحمل: ${e.message?.takeLast(200)}", true)
+                  }
+                }
+              }
+            }
+          }
+          POTATO_EOF
+          cat > android/extra.gradle.kts <<'POTATO_EOF'
+
+          android {
+              packaging { jniLibs { useLegacyPackaging = true } }
+          }
+          dependencies {
+              implementation("io.github.junkfood02.youtubedl-android:library:0.17.2")
+              implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.17.2")
+          }
+          POTATO_EOF
+          cat > src-tauri/Cargo.toml <<'POTATO_EOF'
+          [package]
+          name = "potato"
+          version = "0.1.0"
+          edition = "2021"
+
+          [lib]
+          name = "potato_lib"
+          crate-type = ["staticlib", "cdylib", "rlib"]
+
+          [build-dependencies]
+          tauri-build = { version = "2", features = [] }
+
+          [dependencies]
+          tauri = { version = "2", features = [] }
+
+          [profile.release]
+          opt-level = "z"
+          lto = true
+          strip = true
+          POTATO_EOF
+          cat > src-tauri/build.rs <<'POTATO_EOF'
+          fn main() { tauri_build::build() }
+          POTATO_EOF
+          cat > src-tauri/src/main.rs <<'POTATO_EOF'
+          fn main() { potato_lib::run() }
+          POTATO_EOF
+          cat > src-tauri/src/lib.rs <<'POTATO_EOF'
+          #[cfg_attr(mobile, tauri::mobile_entry_point)]
+          pub fn run() {
+              tauri::Builder::default()
+                  .run(tauri::generate_context!())
+                  .expect("failed to run Potato");
+          }
+          POTATO_EOF
+          cat > src-tauri/tauri.conf.json <<'POTATO_EOF'
+          {
+            "productName": "Potato",
+            "version": "0.1.0",
+            "identifier": "com.potato.app",
+            "build": { "frontendDist": "../ui" },
+            "app": { "windows": [{ "title": "Potato" }], "security": { "csp": null } },
+            "bundle": { "android": { "minSdkVersion": 30 } }
+          }
+          POTATO_EOF
+          python3 - <<'POTATO_EOF'
+          import zlib,struct
+          n=512
+          rows=b''.join(b'\0'+b''.join(bytes((168,102,43,255)) if ((x-256)/180)**2+((y-256)/225)**2<1 else bytes((243,217,164,255)) for x in range(n)) for y in range(n))
+          c=lambda t,d:struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d))
+          open('icon.png','wb').write(b'\x89PNG\r\n\x1a\n'+c(b'IHDR',struct.pack('>IIBBBBB',n,n,8,6,0,0,0))+c(b'IDAT',zlib.compress(rows))+c(b'IEND',b''))
+          POTATO_EOF
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - run: rustup target add aarch64-linux-android
+      - run: cargo install tauri-cli --version "^2" --locked
+      - run: |
+          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          cargo tauri icon icon.png
+          cargo tauri android init
+          cp android/MainActivity.kt src-tauri/gen/android/app/src/main/java/com/potato/app/
+          cat android/extra.gradle.kts >> src-tauri/gen/android/app/build.gradle.kts
+          cargo tauri android build --apk --debug --target aarch64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Potato
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
