@@ -42,8 +42,11 @@ jobs:
           cat > android/MainActivity.kt <<'POTATO_EOF'
           package com.potato.app
 
+          import android.content.ContentValues
           import android.os.Bundle
-          import android.os.Environment
+          import android.provider.MediaStore
+          import android.view.View
+          import android.webkit.MimeTypeMap
           import android.webkit.JavascriptInterface
           import android.webkit.WebView
           import com.yausername.ffmpeg.FFmpeg
@@ -59,6 +62,31 @@ jobs:
 
             override fun onCreate(savedInstanceState: Bundle?) {
               super.onCreate(savedInstanceState)
+              window.statusBarColor = 0xFFF3D9A4.toInt()
+              @Suppress("DEPRECATION")
+              window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            }
+
+            private fun saveToGallery(file: File): Boolean {
+              val type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase())
+              if (type == null || !type.startsWith("video/")) return false
+              val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
+                put(MediaStore.MediaColumns.MIME_TYPE, type)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/Potato")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+              }
+              val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return false
+              try {
+                contentResolver.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out) } }
+              } catch (e: Exception) {
+                contentResolver.delete(uri, null, null)
+                throw e
+              }
+              values.clear()
+              values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+              contentResolver.update(uri, values, null, null)
+              return true
             }
 
             override fun onWebViewCreate(webView: WebView) {
@@ -93,7 +121,8 @@ jobs:
                 if (!url.startsWith("http")) return
                 thread {
                   try {
-                    val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Potato")
+                    val dir = File(cacheDir, "potato")
+                    dir.deleteRecursively()
                     dir.mkdirs()
                     val req = YoutubeDLRequest(url)
                     req.addOption("-o", "${dir.absolutePath}/%(title).80B [%(id)s].%(ext)s")
@@ -102,8 +131,11 @@ jobs:
                     req.addOption("--no-playlist")
                     req.addOption("--no-mtime")
                     YoutubeDL.getInstance().execute(req, null) { p, _, _ -> js("progress($p)") }
+                    val saved = dir.listFiles().orEmpty().count { saveToGallery(it) }
+                    dir.deleteRecursively()
+                    if (saved == 0) throw Exception("ما لگيت ملف فيديو")
                     js("progress(100)")
-                    status("تم الحفظ في Download/Potato", true)
+                    status("تم الحفظ بالاستوديو ✅", true)
                   } catch (e: Exception) {
                     status("ما تحمل: ${e.message?.takeLast(200)}", true)
                   }
