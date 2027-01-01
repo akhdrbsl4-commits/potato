@@ -29,7 +29,10 @@ jobs:
           <p id="msg" role="status">جاري التجهيز…</p>
           <script>
           const $=id=>document.getElementById(id);
-          function status(text,ready){$('msg').textContent=text;$('go').disabled=!ready}
+          let queued=false;
+          function status(text,ready){$('msg').textContent=text;$('go').disabled=!ready;if(ready)next()}
+          function next(){if(queued&&!$('go').disabled){queued=false;$('go').click()}}
+          function share(text){$('url').value=(text.match(/https?:\/\/\S+/)||[text])[0];queued=true;next()}
           function progress(v){$('bar').value=Math.max(0,v)}
           $('go').onclick=()=>{
             const m=$('url').value.match(/https?:\/\/\S+/);
@@ -43,6 +46,7 @@ jobs:
           package com.potato.app
 
           import android.content.ContentValues
+          import android.content.Intent
           import android.os.Bundle
           import android.provider.MediaStore
           import android.view.View
@@ -59,9 +63,30 @@ jobs:
           class MainActivity : TauriActivity() {
             private var web: WebView? = null
             private var started = false
+            private var pageReady = false
+            private var shared: String? = null
+
+            private fun take(intent: Intent?) {
+              if (intent?.action == Intent.ACTION_SEND) shared = intent.getStringExtra(Intent.EXTRA_TEXT)
+            }
+
+            private fun deliver() = runOnUiThread {
+              val text = shared
+              if (pageReady && text != null) {
+                shared = null
+                js("share(${JSONObject.quote(text)})")
+              }
+            }
+
+            override fun onNewIntent(intent: Intent) {
+              super.onNewIntent(intent)
+              take(intent)
+              deliver()
+            }
 
             override fun onCreate(savedInstanceState: Bundle?) {
               super.onCreate(savedInstanceState)
+              if (savedInstanceState == null) take(intent)
               window.statusBarColor = 0xFFF3D9A4.toInt()
               @Suppress("DEPRECATION")
               window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
@@ -100,6 +125,8 @@ jobs:
             inner class Bridge {
               @JavascriptInterface
               fun ready() {
+                pageReady = true
+                deliver()
                 if (started) return
                 started = true
                 thread {
@@ -216,6 +243,17 @@ jobs:
           cargo tauri android init
           cp android/MainActivity.kt src-tauri/gen/android/app/src/main/java/com/potato/app/
           cat android/extra.gradle.kts >> src-tauri/gen/android/app/build.gradle.kts
+          python3 - <<'POTATO_EOF'
+          p='src-tauri/gen/android/app/src/main/AndroidManifest.xml'
+          s=open(p).read()
+          f='<intent-filter><action android:name="android.intent.action.SEND"/><category android:name="android.intent.category.DEFAULT"/><data android:mimeType="text/plain"/></intent-filter>'
+          assert '</intent-filter>' in s and 'singleTask' in s or '</activity>' in s
+          s=s.replace('</activity>',f+'</activity>',1)
+          if 'android:launchMode' not in s:
+              s=s.replace('<activity','<activity android:launchMode="singleTask"',1)
+          assert f in s
+          open(p,'w').write(s)
+          POTATO_EOF
           cargo tauri android build --apk --debug --target aarch64
       - uses: actions/upload-artifact@v4
         with:
